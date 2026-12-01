@@ -7,6 +7,7 @@ use crate::skills_helpers::skill_description;
 use crate::skills_helpers::skill_display_name;
 use crate::task_mentions::MAX_TASK_TITLE_CHARS;
 use crate::task_mentions::TaskMention;
+use crate::thread_label::ThreadLabelStyle;
 
 use super::candidate::Candidate;
 use super::candidate::MentionType;
@@ -54,6 +55,7 @@ pub(crate) fn build_search_catalog(
                 task.snippet.chars().take(MAX_TASK_TITLE_CHARS).collect(),
             ],
             mention_type: MentionType::Task,
+            label_style: task.label_style,
             selection: Selection::Tool {
                 insert_text: format!("@{title}"),
                 path: Some(format!("thread://{}", task.thread_id)),
@@ -76,6 +78,7 @@ pub(crate) fn build_peer_catalog(peers: &[crate::peer_mentions::PeerMention]) ->
             )),
             search_terms: vec![codex_claude_peer::names::normalize_name(&peer.name)],
             mention_type: MentionType::Peer,
+            label_style: ThreadLabelStyle::Plain,
             selection: Selection::Tool {
                 insert_text: codex_claude_peer::names::mention(&peer.name),
                 path: Some(format!(
@@ -102,6 +105,7 @@ fn skill_candidate(skill: &SkillMetadata) -> Candidate {
         description,
         search_terms,
         mention_type: MentionType::Skill,
+        label_style: ThreadLabelStyle::Plain,
         selection: Selection::Tool {
             insert_text: format!("${skill_name}"),
             path: Some(skill.path.as_str().to_owned()),
@@ -128,6 +132,7 @@ fn plugin_candidate(plugin: &PluginCapabilitySummary) -> Candidate {
         description: plugin_description(plugin),
         search_terms,
         mention_type: MentionType::Plugin,
+        label_style: ThreadLabelStyle::Plain,
         selection: Selection::Tool {
             insert_text: format!("@{mention_name}"),
             path: Some(format!("plugin://{}", plugin.config_name)),

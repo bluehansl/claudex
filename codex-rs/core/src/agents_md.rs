@@ -34,6 +34,8 @@ use codex_exec_server::ReadFileOptions;
 use codex_extension_api::Instructions;
 use codex_file_system::FileSystemSandboxContext;
 use codex_file_system::FindUpErrorPolicy;
+use codex_file_system::MAX_METADATA_BATCH_BYTES;
+use codex_file_system::MAX_METADATA_BATCH_PROBES;
 use codex_file_system::find_nearest_ancestor_with_markers;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathConvention;
@@ -208,49 +210,6 @@ async fn agents_md_paths(
 ) -> io::Result<Vec<PathUri>> {
     let dir = cwd.clone();
 
-    let search_dirs = if let Some(home_root) = home_instruction_root(&dir)? {
-        search_dirs_from_root_to_dir(home_root, dir)
-    } else {
-        project_search_dirs(config, dir, fs, sandbox).await?
-    };
-
-    let candidate_filenames = candidate_filenames(config, cwd);
-    let candidate_filenames = &candidate_filenames;
-    let mut results = futures::stream::iter(search_dirs)
-        .map(|directory| async move {
-            for name in candidate_filenames {
-                let candidate = directory
-                    .join(name)
-                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-                match fs
-                    .get_metadata(&candidate, GetMetadataOptions::default(), sandbox)
-                    .await
-                {
-                    Ok(metadata) if metadata.is_file => return Ok(Some(candidate)),
-                    Ok(_) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => return Err(err),
-                }
-            }
-            Ok(None)
-        })
-        .buffered(MAX_CONCURRENT_ANCESTOR_PROBES);
-    let mut found = Vec::new();
-    while let Some(result) = results.next().await {
-        if let Some(candidate) = result? {
-            found.push(candidate);
-        }
-    }
-
-    Ok(found)
-}
-
-async fn project_search_dirs(
-    config: &Config,
-    dir: PathUri,
-    fs: &dyn ExecutorFileSystem,
-    sandbox: Option<&FileSystemSandboxContext>,
-) -> io::Result<Vec<PathUri>> {
     let mut merged = TomlValue::Table(toml::map::Map::new());
     for layer in config.config_layer_stack.layers_low_to_high() {
         if matches!(layer.name, ConfigLayerSource::Project { .. }) {
@@ -266,19 +225,66 @@ async fn project_search_dirs(
             default_project_root_markers()
         }
     };
-    let project_root = find_nearest_ancestor_with_markers(
+    let filenames = candidate_filenames(config, cwd);
+    let home_root = home_instruction_root(&dir)?;
+    match batched_instruction_paths(
         fs,
-        &dir,
-        project_root_markers,
-        FindUpErrorPolicy::Ignore,
+        cwd,
+        home_root.as_ref(),
+        &project_root_markers,
+        &filenames,
         sandbox,
     )
-    .await?;
-    if let Some(root) = project_root {
-        Ok(search_dirs_from_root_to_dir(root, dir))
-    } else {
-        Ok(vec![dir])
+    .await
+    {
+        Ok(paths) => return Ok(paths),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {}
+        Err(err) => return Err(err),
     }
+    let search_root = match home_root {
+        Some(root) => Some(root),
+        None => {
+            find_nearest_ancestor_with_markers(
+                fs,
+                &dir,
+                project_root_markers,
+                FindUpErrorPolicy::Ignore,
+                sandbox,
+            )
+            .await?
+        }
+    };
+    let search_dirs = if let Some(root) = search_root {
+        search_dirs_from_root_to_dir(root, dir)
+    } else {
+        vec![dir]
+    };
+
+    let candidate_filenames = &filenames;
+    let mut results = futures::stream::iter(search_dirs)
+        .map(|directory| async move {
+            for name in candidate_filenames {
+                let candidate = directory
+                    .join(name)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+                let metadata = fs
+                    .get_metadata(&candidate, GetMetadataOptions::default(), sandbox)
+                    .await;
+                if let Some(result) = select_instruction(candidate, metadata) {
+                    return result.map(Some);
+                }
+            }
+            Ok(None)
+        })
+        .buffered(MAX_CONCURRENT_ANCESTOR_PROBES);
+    let mut found = Vec::new();
+    while let Some(result) = results.next().await {
+        if let Some(candidate) = result? {
+            found.push(candidate);
+        }
+    }
+
+    Ok(found)
 }
 
 fn search_dirs_from_root_to_dir(root: PathUri, dir: PathUri) -> Vec<PathUri> {
@@ -313,6 +319,104 @@ fn home_instruction_root(cwd: &PathUri) -> io::Result<Option<PathUri>> {
         Ok(Some(PathUri::from_abs_path(&home)))
     } else {
         Ok(None)
+    }
+}
+
+/// Start with the working directory, which is always in scope. The first batch
+/// also checks root markers to find any other directories to include. Each round
+/// checks just the next filename in each unresolved directory.
+async fn batched_instruction_paths(
+    fs: &dyn ExecutorFileSystem,
+    cwd: &PathUri,
+    home_root: Option<&PathUri>,
+    markers: &[String],
+    names: &[&str],
+    sandbox: Option<&FileSystemSandboxContext>,
+) -> io::Result<Vec<PathUri>> {
+    let search_directory = |dir| (dir, names.iter(), None);
+    let mut directories = vec![search_directory(cwd.clone())];
+    if let Some(root) = home_root {
+        directories = search_dirs_from_root_to_dir(root.clone(), cwd.clone())
+            .into_iter()
+            .rev()
+            .map(search_directory)
+            .collect();
+    }
+    let mut check_markers = home_root.is_none() && !markers.is_empty();
+
+    loop {
+        let mut paths = Vec::new();
+        let mut bytes = 0usize;
+        let mut add_path = |dir: &PathUri, name: &str| {
+            let path = dir.join(name).map_err(|_| io::ErrorKind::Unsupported)?;
+            bytes = bytes.saturating_add(path.to_string().len());
+            if paths.len() >= MAX_METADATA_BATCH_PROBES || bytes > MAX_METADATA_BATCH_BYTES {
+                return Err(io::ErrorKind::Unsupported);
+            }
+            paths.push(path);
+            Ok(())
+        };
+        let mut instruction_slots = Vec::new();
+        for (dir, remaining, found) in directories.iter_mut().rev() {
+            if matches!(found, Some(Err(_))) {
+                break;
+            }
+            if found.is_none()
+                && let Some(name) = remaining.next()
+            {
+                add_path(dir, name)?;
+                instruction_slots.push(found);
+            }
+        }
+        if instruction_slots.is_empty() {
+            break;
+        }
+
+        if check_markers {
+            for dir in cwd.ancestors() {
+                for marker in markers {
+                    add_path(&dir, marker)?;
+                }
+            }
+            check_markers = false;
+        }
+
+        let results = fs
+            .get_metadata_batch(&paths, GetMetadataOptions::default(), sandbox)
+            .await?;
+        if results.len() != paths.len() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+
+        // Marker results, when present, follow the instruction results, nearest directory first.
+        let nearest_marker = results[instruction_slots.len()..]
+            .iter()
+            .position(Result::is_ok);
+        for ((slot, path), result) in instruction_slots.into_iter().zip(paths).zip(results) {
+            *slot = select_instruction(path, result);
+        }
+
+        if let Some(index) = nearest_marker {
+            let depth = index / markers.len();
+            directories.extend(cwd.ancestors().skip(1).take(depth).map(search_directory));
+        }
+    }
+    directories
+        .into_iter()
+        .rev()
+        .filter_map(|(_, _, found)| found)
+        .collect()
+}
+
+fn select_instruction(
+    path: PathUri,
+    result: io::Result<codex_file_system::FileMetadata>,
+) -> Option<io::Result<PathUri>> {
+    match result {
+        Ok(metadata) if metadata.is_file => Some(Ok(path)),
+        Ok(_) => None,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => Some(Err(err)),
     }
 }
 
