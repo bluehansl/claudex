@@ -18,6 +18,13 @@ on:
         type: boolean
         required: false
         default: false
+      macos_runner:
+        description: "Standard Apple Silicon runner for building and verifying the package"
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+        default: macos-15
 
 jobs:
   package:
@@ -41,7 +48,7 @@ jobs:
           - package: claudex-darwin-arm64
             npm_tag: darwin-arm64
             target: aarch64-apple-darwin
-            runner: macos-15
+            runner: ${{ inputs.macos_runner == 'macos-26' && 'macos-26' || 'macos-15' }}
           - package: claudex-win32-x64
             npm_tag: win32-x64
             target: x86_64-pc-windows-msvc
@@ -456,7 +463,7 @@ jobs:
     name: Verify and publish npm
     needs: package
     if: github.repository == 'bluehansl/claudex' && github.event_name == 'workflow_dispatch' && inputs.publish
-    runs-on: macos-15
+    runs-on: ${{ inputs.macos_runner == 'macos-26' && 'macos-26' || 'macos-15' }}
     timeout-minutes: 45
     permissions:
       contents: read

@@ -75,6 +75,9 @@ gh workflow run claudex-platform-packages.yml \
 
 ## 실패와 재시도
 
+- macOS 러너를 배정받기 전에 취소된 경우, 같은 릴리스 브랜치의 수동 실행에
+  `-f macos_runner=macos-26`을 추가하면 빌드와 게시 검증에 이 ARM64 러너를 사용합니다.
+
 - OIDC 인증 실패: npm 등록의 저장소·workflow 파일명·직접 게시 권한을 확인합니다.
   `npm whoami`는 OIDC 게시 인증 상태를 검증하는 명령이 아닙니다.
 - 플랫폼 게시 후 루트 게시만 실패한 경우, 같은 run의 실패한 publish job을 재실행합니다.
