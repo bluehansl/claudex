@@ -322,10 +322,16 @@ jobs:
         run: |
           set -euo pipefail
           build_args=(--bin claudex --bin codex-code-mode-host)
-          if [[ "${TARGET}" == *windows* ]]; then
+          if [[ "${TARGET}" == aarch64-apple-darwin ]]; then
+            # Keep the optimized build within the standard Apple Silicon runner's memory.
+            export CARGO_PROFILE_RELEASE_LTO=false
+            export CARGO_BUILD_JOBS=2
+            unset RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER
+            build_args+=(--bin codex-exec-server)
+          elif [[ "${TARGET}" == *windows* ]]; then
             build_args+=(--bin codex-command-runner --bin codex-windows-sandbox-setup)
           fi
-          cargo build --target "${TARGET}" --release "${build_args[@]}"
+          cargo build --locked --target "${TARGET}" --release "${build_args[@]}"
 
       - name: Build symbols archive and strip binaries
         if: env.SHOULD_BUILD == 'true' && contains(matrix.target, 'linux')
@@ -396,6 +402,8 @@ jobs:
               --package-dir "${package_dir}"
               --force
             )
+          elif [[ "${TARGET}" == aarch64-apple-darwin ]]; then
+            package_args+=(--exec-server-bin "codex-rs/target/${TARGET}/release/codex-exec-server" --strip all)
           elif [[ "${TARGET}" == *linux* ]]; then
             package_args+=(
               --bwrap-bin "codex-rs/target/${TARGET}/release/bwrap"
